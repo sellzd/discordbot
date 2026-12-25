@@ -1,7 +1,10 @@
 import os
+import re
 import discord
 from discord import app_commands
 from discord import PermissionOverwrite as PO
+from opentelemetry import trace
+from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
 
 SITE = "https://manjamm.vercel.app"
 GOLD = discord.Color(0xD4AF37)
@@ -28,6 +31,23 @@ LAYOUT = [
 VOICE = [("🔊 الصوت", "chat", ["🔊 العام", "🎧 الدعم الصوتي"]),
          ("💎 صوت الزباين", "vip", ["💎 VIP"])]
 TICKETS = "📩 التذاكر"
+
+tracer = trace.get_tracer("discordbot")
+
+
+def traced(name):
+    """Root span for one Discord event, so the API calls it makes share a trace."""
+    return tracer.start_as_current_span(name, kind=trace.SpanKind.CONSUMER)
+
+
+def redact_url(url):
+    """Keep interaction/webhook tokens and signed CDN query strings out of traces."""
+    return re.sub(r"/(interactions|webhooks)/(\d+)/[^/]+", r"/\1/\2/REDACTED", str(url.with_query(None)))
+
+
+# opentelemetry-instrument already patched aiohttp; patch again to filter URLs.
+AioHttpClientInstrumentor().uninstrument()
+AioHttpClientInstrumentor().instrument(url_filter=redact_url)
 
 
 def role(guild, name):
@@ -56,6 +76,7 @@ class Verify(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="موافق على القوانين ✅", style=discord.ButtonStyle.success, custom_id="verify")
+    @traced("button verify")
     async def verify(self, interaction, button):
         await interaction.user.add_roles(role(interaction.guild, MEMBER))
         await interaction.response.send_message("تم، أهلاً فيك!", ephemeral=True)
@@ -67,6 +88,7 @@ class CloseTicket(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="إغلاق التذكرة 🔒", style=discord.ButtonStyle.danger, custom_id="close")
+    @traced("button close")
     async def close(self, interaction, button):
         staff = {role(interaction.guild, n) for n in (OWNER, ADMIN, SUPPORT)}
         if not staff & set(interaction.user.roles):
@@ -81,6 +103,7 @@ class OpenTicket(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="افتح تذكرة 🎫", style=discord.ButtonStyle.primary, custom_id="ticket")
+    @traced("button open")
     async def open(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
         guild, user = interaction.guild, interaction.user
@@ -173,6 +196,7 @@ async def protect(guild):
 
 @app_commands.command(name="product", description="نشر منتج جديد")
 @app_commands.default_permissions(administrator=True)
+@traced("command /product")
 async def product(interaction: discord.Interaction, name: str, price: str, description: str, link: str):
     if not link.startswith("https://"):
         return await interaction.response.send_message("الرابط لازم يبدأ بـ https://", ephemeral=True)
@@ -187,6 +211,7 @@ async def product(interaction: discord.Interaction, name: str, price: str, descr
 
 @app_commands.command(name="announce", description="إعلان جديد")
 @app_commands.default_permissions(administrator=True)
+@traced("command /announce")
 async def announce(interaction: discord.Interaction, title: str, text: str):
     channel = discord.utils.get(interaction.guild.text_channels, name="📢・الإعلانات")
     await channel.send(embed=discord.Embed(title=title, description=text, color=GOLD))
@@ -195,6 +220,7 @@ async def announce(interaction: discord.Interaction, title: str, text: str):
 
 @app_commands.command(name="customer", description="إعطاء رتبة زبون")
 @app_commands.default_permissions(administrator=True)
+@traced("command /customer")
 async def customer(interaction: discord.Interaction, member: discord.Member):
     await member.add_roles(role(interaction.guild, CUSTOMER))
     await log(interaction.guild, f"💎 {member.mention} صار زبون، بواسطة {interaction.user.mention}")
@@ -226,6 +252,7 @@ async def fill(guild):
 
 @app_commands.command(name="post", description="نشر رسالة مرتبة بأي قناة")
 @app_commands.default_permissions(administrator=True)
+@traced("command /post")
 async def post_message(interaction: discord.Interaction, channel: discord.TextChannel, title: str, text: str):
     await channel.send(embed=discord.Embed(title=title, description=text, color=GOLD))
     await interaction.response.send_message("انتشرت ✅", ephemeral=True)
@@ -233,6 +260,7 @@ async def post_message(interaction: discord.Interaction, channel: discord.TextCh
 
 @app_commands.command(name="deliver", description="تسليم ملف لزبون بعد التأكد من الدفع")
 @app_commands.default_permissions(administrator=True)
+@traced("command /deliver")
 async def deliver(interaction: discord.Interaction, member: discord.Member, product_name: str,
                   file: discord.Attachment):
     await interaction.response.defer(ephemeral=True)
@@ -249,6 +277,7 @@ async def deliver(interaction: discord.Interaction, member: discord.Member, prod
 
 @app_commands.command(name="review", description="قيّم تجربتك")
 @app_commands.checks.cooldown(1, 3600)
+@traced("command /review")
 async def review(interaction: discord.Interaction, stars: app_commands.Range[int, 1, 5], comment: str):
     if role(interaction.guild, CUSTOMER) not in interaction.user.roles:
         return await interaction.response.send_message("التقييم للزباين فقط.", ephemeral=True)
@@ -260,6 +289,7 @@ async def review(interaction: discord.Interaction, stars: app_commands.Range[int
 
 
 class Bot(discord.Client):
+    @traced("on_member_join")
     async def on_member_join(self, member):
         channel = discord.utils.get(member.guild.text_channels, name="👋・الترحيب")
         rules = discord.utils.get(member.guild.text_channels, name="📜・القوانين")
@@ -268,13 +298,15 @@ class Bot(discord.Client):
                                delete_after=600)
         await log(member.guild, f"📥 انضم {member.mention}")
 
+    @traced("on_member_remove")
     async def on_member_remove(self, member):
         await log(member.guild, f"📤 غادر {member}")
 
     async def on_message(self, message):
         if getattr(message.channel, "name", "") == "💡・اقتراحات" and not message.author.bot:
-            await message.add_reaction("👍")
-            await message.add_reaction("👎")
+            with traced("on_suggestion"):
+                await message.add_reaction("👍")
+                await message.add_reaction("👎")
 
     async def setup_hook(self):
         self.tree = app_commands.CommandTree(self)
@@ -283,6 +315,7 @@ class Bot(discord.Client):
         for view in (Verify(), OpenTicket(), CloseTicket()):
             self.add_view(view)
 
+    @traced("on_ready")
     async def on_ready(self):
         for guild in self.guilds:
             await build(guild)
